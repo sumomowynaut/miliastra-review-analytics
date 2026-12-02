@@ -153,6 +153,9 @@ python src/analyze.py --raw examples/{slug}/raw_public.json --outdir out \\
     --domain-lexicon templates/domain_example.json
 ```
 
+> 不传 `--domain-lexicon` 也能跑，但通用词典覆盖率明显偏低 ——
+> 领域机制词（如「长将」「照脸」）不在通用词典里。
+
 ## 文件说明
 
 | 文件 | 说明 |

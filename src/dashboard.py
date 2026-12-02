@@ -44,6 +44,8 @@ tr:hover td{background:#1c2128}
 .tags{display:flex;flex-wrap:wrap;gap:7px;margin:10px 0}
 .tag{background:#21262d;border:1px solid #30363d;border-radius:14px;padding:4px 12px;font-size:12px}
 .tag .n{color:#58a6ff;font-weight:600;margin-left:5px}
+.dim{color:#6e7681}
+.note-cell{color:#7d8590;font-size:12px}
 .chart{width:100%;height:auto;display:block}
 .legend{display:flex;gap:18px;font-size:12px;color:#7d8590;margin-bottom:10px;
  flex-wrap:wrap}
@@ -57,6 +59,19 @@ tr:hover td{background:#1c2128}
 @media(max-width:640px){body{padding:16px 12px 40px}.kpv{font-size:22px}
  table{font-size:12px}th,td{padding:7px 8px}}
 """
+
+
+def _parse_rate(v):
+    """把 '79.2%' / 79.2 / '79.2' 统一成 float；拿不到返回 None"""
+    if v is None:
+        return None
+    s = str(v).strip().rstrip("%")
+    if not s:
+        return None
+    try:
+        return float(s)
+    except (ValueError, TypeError):
+        return None
 
 
 def _esc(s):
@@ -126,6 +141,8 @@ def build_dashboard(analysis, details, out_path, level_id="", title="",
     ts = r["template_stats"]
     ap, rl = rates["apparent"], rates["real"]
     cov = analysis.get("coverage", {})
+    # 数据截止日取自数据本身，不是生成时间 —— 读者需要知道"这份报告讲到哪天"
+    cutoff = r.get("data_cutoff") or (meta or {}).get("_cutoff") or "未知"
 
     html = [f"""<!DOCTYPE html>
 <html lang="zh-CN"><head>
@@ -136,22 +153,38 @@ def build_dashboard(analysis, details, out_path, level_id="", title="",
 </head><body><div class="wrap">
 <h1>千星奇域 · {_esc(title or level_id)}</h1>
 <div class="sub">{_esc(subtitle)} ID <span class="mono">{_esc(level_id)}</span> ·
-生成于 {datetime.now():%Y-%m-%d %H:%M}</div>"""]
+数据截止 {_esc(cutoff)} ｜ 生成于 {datetime.now():%Y-%m-%d %H:%M}</div>"""]
 
     # KPI
     html.append('<div class="kpis">')
     html.append(f'''<div class="kpi"><div class="kpl">总评论数</div>
 <div class="kpv">{ap['total']}</div>
 <div class="kvd">含 {ts['template_count']} 条系统模板</div></div>''')
+
+    # 表观好评率 —— 与官方值的比对必须是**实际算过**的，不能无条件写"一致"
+    official = _parse_rate((meta or {}).get("goodRate"))
+    if official is None:
+        off_cls, off_note = "", "官方值未获取，无法校验"
+    elif abs(ap["good_rate"] - official) < 0.5:
+        off_cls, off_note = "up", f"与官方 {official:.1f}% 一致"
+    else:
+        off_cls, off_note = "warn", f"官方 {official:.1f}%，差 {ap['good_rate']-official:+.1f}pt"
     html.append(f'''<div class="kpi"><div class="kpl">表观好评率</div>
-<div class="kpv up">{ap['good_rate']:.1f}%</div>
-<div class="kvd">与官方公布值口径一致</div></div>''')
+<div class="kpv {off_cls}">{ap['good_rate']:.1f}%</div>
+<div class="kvd">{_esc(off_note)}</div></div>''')
+
     html.append(f'''<div class="kpi"><div class="kpl">真实好评率</div>
 <div class="kpv warn">{rl['good_rate']:.1f}%</div>
 <div class="kvd">已剥离 {ts['template_count']} 条模板</div></div>''')
     html.append(f'''<div class="kpi"><div class="kpl">真实差评率</div>
 <div class="kpv down">{rl['bad_rate']:.1f}%</div>
-<div class="kvd">表观仅 {ap['bad_rate']:.1f}%（低估 {rates['delta_bad_rate']:.1f}pt）</div></div>''')
+<div class="kvd">95%CI {rl['bad_ci'][0]}–{rl['bad_ci'][1]}% ｜ 表观 {ap['bad_rate']:.1f}%</div></div>''')
+
+    rw = analysis.get("recent_window") or {}
+    if rw.get("total"):
+        html.append(f'''<div class="kpi"><div class="kpl">近 {rw['days']} 天差评率</div>
+<div class="kpv down">{rw['bad_rate']:.1f}%</div>
+<div class="kvd">{rw['bad']}/{rw['total']} 条 · CI {rw['bad_ci'][0]}–{rw['bad_ci'][1]}%</div></div>''')
     html.append(f'''<div class="kpi"><div class="kpl">模板语占比</div>
 <div class="kpv" style="color:#6e7681">{ts['template_pct']:.1f}%</div>
 <div class="kvd">{ts['real_count']} 条真实评论</div></div>''')
@@ -159,16 +192,19 @@ def build_dashboard(analysis, details, out_path, level_id="", title="",
 
     # 核心洞察
     html.append('<h2>核心发现</h2>')
+    # 「官方公布的 X%」只在真的拿到官方值时才这么说；否则说「表观口径」
+    shown = (f"官方公布的 {official:.1f}%" if official is not None
+             else f"表观口径 {ap['good_rate']:.1f}%")
     if ap["bad_rate"] < rl["bad_rate"]:
         tpl_title = "① 表观好评率被系统模板抬高"
         shift = (f'把表观差评率从真实的 {rl["bad_rate"]:.1f}% '
                  f'拉低到 {ap["bad_rate"]:.1f}%')
-        bias = f'<b>只看官方公布的 {ap["good_rate"]:.1f}% 会高估体验。</b>'
+        bias = f'<b>只看{shown} 会高估体验。</b>'
     elif ap["bad_rate"] > rl["bad_rate"]:
         tpl_title = "① 系统模板掩盖了真实好评"
         shift = (f'把表观差评率从真实的 {rl["bad_rate"]:.1f}% '
                  f'抬高到 {ap["bad_rate"]:.1f}%')
-        bias = f'<b>只看官方公布的 {ap["good_rate"]:.1f}% 会低估体验。</b>'
+        bias = f'<b>只看{shown} 会低估体验。</b>'
     else:
         tpl_title = "① 系统模板没有改变总体评价"
         shift = f'表观与真实差评率同为 {ap["bad_rate"]:.1f}%'
@@ -219,25 +255,73 @@ def build_dashboard(analysis, details, out_path, level_id="", title="",
     html.append(_trend_chart(analysis.get("monthly_real", [])))
     html.append('<div class="note"><b>提示：</b>占比会被分母稀释 —— 绝对量与占比必须并排看。'
                 '整体差评率下降也可能只是评论总量减少，并不代表体验改善。</div>')
+
+    tr = analysis.get("trend") or {}
+    if tr.get("note"):
+        html.append(f'<div class="note"><b>趋势检验：</b>{_esc(tr["note"])}。</div>')
+
+    # 月度明细表（含 CI）—— 图表之外给出可核对的数字
+    html.append('<table style="margin-top:14px"><tr><th>月份</th>'
+                '<th class="num">真实评论</th><th class="num">差评</th>'
+                '<th class="num">差评率</th><th class="num">95%CI</th>'
+                '<th>备注</th></tr>')
+    for m in analysis.get("monthly_real", []):
+        ci = m.get("bad_ci") or (0, 0)
+        note = m.get("sample_note") or ""
+        if m.get("ci_overlap_prev"):
+            note = (note + " 与上月区间重叠").strip()
+        html.append(f'<tr><td class="mono">{_esc(m["month"])}</td>'
+                    f'<td class="num">{m["total"]}</td>'
+                    f'<td class="num">{m["bad"]}</td>'
+                    f'<td class="num">{m["bad_pct"]:.1f}%</td>'
+                    f'<td class="num mono">{ci[0]}–{ci[1]}%</td>'
+                    f'<td class="note-cell">{_esc(note)}</td></tr>')
+    html.append('</table>')
     html.append('</div>')
 
 
     # 痛点
     html.append('<h2>痛点聚类</h2><div class="card"><table>')
     html.append('<tr><th>痛点类别</th><th class="num">条数</th><th class="num">占差评比</th>'
-                '<th style="width:180px">分布</th><th>代表评论</th></tr>')
+                '<th style="width:180px">分布</th><th>共现类别</th><th>代表评论</th></tr>')
     for t in analysis.get("topics", []):
         pct = t["pct_of_negative"]
         s = t.get("samples", [])
         sample = s[0]["text"] if s else ""
+        overlap = "、".join(t.get("overlap") or []) or "—"
         html.append(f'''<tr><td><b>{_esc(t["category"])}</b></td>
 <td class="num">{t["count"]}</td><td class="num">{pct:.1f}%</td>
 <td><div class="bar"><i class="neg" style="width:{min(100, pct*2.5):.1f}%"></i></div></td>
+<td class="dim">{_esc(overlap)}</td>
 <td>{_esc(sample)}</td></tr>''')
     html.append('</table>')
+
+    # 多标签口径说明 —— 一条评论可以命中多个类别
+    ml = cov.get("multi_label", 0)
+    if ml:
+        html.append(f'<div class="note"><b>多标签：</b>{ml} 条（'
+                    f'{cov.get("multi_label_pct", 0):.1f}%）评论命中了多个类别，'
+                    f'上表按主类别统计，各类别条数相加会超过真实差评总数。</div>')
+
+    # 情绪化吐槽：单独列出，不参与痛点排序
+    emo = cov.get("emotional_rows") or []
+    if emo:
+        n = sum(e["count"] for e in emo)
+        html.append(f'<div class="note"><b>纯情绪差评 {n} 条</b>'
+                    f'（占真实差评 {n / max(1, cov.get("negative_total", 1)) * 100:.1f}%）'
+                    f'—— 无具体产品信息，未计入痛点排序。</div>')
+
     if cov.get("unmatched"):
         html.append(f'<div class="note"><b>未命中 {cov["unmatched"]} 条</b>'
-                    f'（覆盖率 {cov.get("coverage", 0):.1f}%）—— 需人工复核补词典。</div>')
+                    f'（覆盖率 {cov.get("coverage", 0):.1f}%）—— 词典需补充。'
+                    f'下面按可识别的具体名词分组，便于判断该补哪些词：</div>')
+        clusters = cov.get("unmatched_clusters") or []
+        if clusters:
+            html.append('<div class="tags">')
+            for c in clusters:
+                html.append(f'<span class="tag" title="{_esc(c["sample"])}">'
+                            f'{_esc(c["anchor"])}<span class="n">×{c["count"]}</span></span>')
+            html.append('</div>')
     html.append('</div>')
 
     # 高赞

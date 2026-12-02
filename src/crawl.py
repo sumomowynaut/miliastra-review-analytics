@@ -24,7 +24,7 @@ from crawler import crawl, DEFAULT_DELAY
 PASS_RULES = [
     ("count_matches_total", "条数与接口声明一致"),
     ("reply_id_unique", "回复 ID 唯一"),
-    ("span_reasonable", "楼层跨度合理（无漏页）"),
+    ("floor_identity", "楼层恒等式（跨度−空洞==条数）"),
     ("no_degraded_pass", "所有抓取趟均正常"),
     ("all_passes_produced", "每一趟都有产出"),
     ("floor_id_present", "楼层号完整"),

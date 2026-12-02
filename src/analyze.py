@@ -23,7 +23,8 @@ from collections import Counter
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from crawler import crawl
-from strip_templates import classify_templates, dual_rates, group_by_month
+from strip_templates import (classify_templates, dual_rates, group_by_month,
+                             monthly_trend_test, wilson_ci)
 import anonymize
 import schema as schema_mod
 import domain_lexicon
@@ -47,14 +48,39 @@ CATEGORIES = {
         "将军", "次数", "计时", "分钟", "退出", "重开", "重连",
         "匹配", "联机", "单人", "多人", "对手", "公平", "作弊", "耍赖",
         "没有", "缺少", "设置", "选项",
+        # 棋类通用机制词。这类词在竞智类关卡里指向具体规则缺陷，
+        # 不放进领域词典 —— 否则换一个棋类关卡就要重新维护一遍。
+        "老将", "将帅", "照脸", "对脸", "王不见王", "怼脸",
+        "长将", "长捉", "连将", "认输", "投降", "悔棋",
     ],
-    "合规与审核": ["过审", "审核", "违规", "下架", "封"],
+    "合规与审核": ["过审", "审核", "违规", "下架", "封", "封号", "封禁", "误封"],
     # ★ 纯情绪吐槽 —— 单独归类，不混入功能类别
     #   这类评论没有可行动的产品信息，混进去会污染痛点排序。
     #   单列出来是为了让"未命中"里剩下的确实是产品问题。
     "情绪化吐槽": ["垃圾", "恶心", "白痴", "脑瘫", "离谱", "依托", "答辩",
                     "rz", "屑", "难看", "烂", "有病", "什么玩意", "做的啥"],
 }
+
+# 泛词 —— 跨类别通用，几乎出现在任何负面评论里。
+#
+# 「没有」「不能」「缺少」本身不代表任何类别，只表示"有缺失"。
+# 如果让它们参与类别归属，会出现两类错误：
+#   1. 泛词多的类别碾压泛词少的类别（「设置里没有选项，按钮点不动」判成规则问题）
+#   2. 泛词单独成类（「这个音效没有」判成规则问题，而不是音画问题）
+#
+# 处理方式：泛词只作为"有缺陷"的信号，权重记 0，不参与类别竞争；
+# 一个类别如果只靠泛词命中，视为未命中。
+GENERIC_WORDS = {
+    "没有", "不能", "缺少", "无法", "没法", "限制", "设置", "选项",
+    "内容", "机制", "错误", "异常", "失效", "次数", "强制",
+    # 「简单」在「内容与深度」里指"内容浅"，在「关卡设计」里指"难度低"，
+    # 单独出现无法判断是哪一个（「简单人机太难打」说的是人机，不是内容浅）。
+    "简单",
+}
+
+# 关键词权重：具体词 1.0，短词 0.5（单字词在中文里误命中率高）
+SPECIFIC_WEIGHT = 1.0
+SHORT_WEIGHT = 0.5
 
 # 否定语境 —— 只否定「缺陷本身」，不能把整句丢掉。
 #
@@ -85,33 +111,59 @@ def _strip_negated_defects(text):
 
 
 def _match_categories(text, cats):
-    """返回 {类别: [命中的关键词, ...]} —— 允许一条评论命中多个类别"""
+    """返回 {类别: [命中的关键词, ...]} —— 允许一条评论命中多个类别
+
+    泛词（GENERIC_WORDS）不参与匹配：它们只说明"有缺失"，不指向任何类别。
+    """
     text = _strip_negated_defects(text)
     hits = {}
     for cat, kws in cats.items():
-        matched = [k for k in kws if k.lower() in text]
+        matched = [k for k in kws
+                   if k.lower() in text and k not in GENERIC_WORDS]
         if matched:
             hits[cat] = matched
     return hits
 
 
+def _kw_weight(kw):
+    """关键词权重：单字词在中文里误命中率高，权重减半"""
+    return SPECIFIC_WEIGHT if len(kw) >= 2 else SHORT_WEIGHT
+
+
 def _primary_category(hits):
     """
-    多类别命中时选一个主类别：
-      1. 最长关键词优先（更具体的语义优先于「卡」这类泛词）
-      2. 同长度时命中词更多者优先
-      3. 再按词典顺序稳定排序
+    多类别命中时选一个主类别。
+
+    排序依据（依次）：
+      1. 命中词的最高权重（具体词 > 单字词）
+      2. 加权得分（权重和，避免"命中词多"碾压"命中词准"）
+      3. 最长关键词长度
+      4. 词典顺序（稳定排序）
+
+    旧实现用「命中词数量」做次排序，导致泛词多的类别获胜 ——
+    「设置里没有选项，按钮点不动」会被判成规则问题，而不是 UI 问题。
+    现在泛词不参与匹配，且用权重和而非个数，这条错误不再出现。
+
     其余命中类别记录在 overlap 里，供人工复核。
     """
     ranked = []
     for order, (cat, matched) in enumerate(hits.items()):
-        ranked.append((max(len(k) for k in matched), len(matched), -order, cat))
+        weights = [_kw_weight(k) for k in matched]
+        ranked.append((max(weights), round(sum(weights), 3),
+                       max(len(k) for k in matched), -order, cat))
     ranked.sort(reverse=True)
-    return ranked[0][3]
+    return ranked[0][4]
+
+
+EMOTIONAL_CATEGORY = "情绪化吐槽"
 
 
 def cluster_topics(negative_rows, domain=None, categories=None):
-    """痛点聚类：词典召回 + 逐词否定剔除 + 重叠记录 + 未命中率报告"""
+    """痛点聚类：词典召回 + 逐词否定剔除 + 重叠记录 + 未命中率报告
+
+    情绪化吐槽单独统计，不进入痛点排序：
+    纯辱骂没有可行动的产品信息，排进痛点榜只会挤掉真实问题。
+    """
     cats = categories or CATEGORIES
     if domain:
         cats = domain_lexicon.merge_categories(cats, domain)
@@ -144,10 +196,11 @@ def cluster_topics(negative_rows, domain=None, categories=None):
     # 计数与未命中率
     total = len(negative_rows)
     stats = []
+    emotional_rows = []
     for cat, rows in matched.items():
         if not rows:
             continue
-        stats.append({
+        item = {
             "category": cat,
             "count": len(rows),
             "pct_of_negative": len(rows) / total * 100 if total else 0,
@@ -158,29 +211,92 @@ def cluster_topics(negative_rows, domain=None, categories=None):
                 {"date": r.get("date", "")[:10], "text": (r.get("content") or "")[:60]}
                 for r in sorted(rows, key=lambda x: -x.get("like", 0))[:3]
             ],
-        })
+        }
+        if cat == EMOTIONAL_CATEGORY:
+            emotional_rows.append(item)
+        else:
+            stats.append(item)
     stats.sort(key=lambda x: -x["count"])
 
-    # 覆盖率分母排除纯情绪吐槽 —— 它们本来就不该被归类
-    classifiable = total - len(emotional)
-    coverage = ((classifiable - len(unmatched)) / classifiable * 100
-                if classifiable else 0)
+    # 覆盖率 = (全量 − 未命中 − 纯情绪) / 全量
+    #
+    # 分母用全量（不剔除纯情绪），但纯情绪不计入"已归类"——
+    # 它们没有可行动的信息，把它们算成"归类成功"是自欺欺人。
+    # 旧实现把纯情绪从分母剔除，等于自己给自己减分母抬分子。
+    emotional_n = sum(e["count"] for e in emotional_rows)
+    covered = total - len(unmatched) - emotional_n
+    coverage = (covered / total * 100) if total else 0
     return stats, {
         "negative_total": total,
         "unmatched": len(unmatched),
-        "emotional": len(emotional),
-        "classifiable": classifiable,
+        "emotional": emotional_n,
+        "emotional_rows": emotional_rows,
+        "covered": covered,
         "coverage": coverage,
         "multi_label": overlap_rows,
         "multi_label_pct": (overlap_rows / len(negative_rows) * 100
                             if negative_rows else 0),
         "coverage_note": ("[WARN] 覆盖率偏低，词典需补充"
                           if coverage < 70 else "[OK] 覆盖率可接受"),
+        # 未命中样本按语义簇取样，而不是取前 N 条。
+        # 前 N 条常常同质，真正的集中问题会藏在后面。
+        "unmatched_clusters": _cluster_unmatched(unmatched, top=6),
         "unmatched_samples": [
             {"date": u.get("date", "")[:10], "text": (u.get("content") or "")[:60]}
             for u in unmatched[:5]
         ],
     }
+
+
+# 未命中聚类的锚点词 —— 比类别关键词更细的「具体名词/机制名」。
+#
+# 这些词故意不进 CATEGORIES：它们太细，进词典会让类别数爆炸。
+# 但它们足以把未命中评论按方向聚起来，让读者知道「这 106 条在说什么」。
+#
+# 维护方式：跑一遍 unclassified 输出，把高频的名词补进来。
+UNMATCHED_ANCHORS = [
+    # 棋类机制
+    "老将", "将帅", "照脸", "对脸", "王不见王", "送将", "长将", "长捉",
+    "悔棋", "求和", "认输", "判负", "判输", "绝杀", "蹩马", "马腿", "炮",
+    "先手", "红棋", "残局", "棋谱", "复盘",
+    # 通用功能
+    "手柄", "音效", "表情", "动画", "皮肤", "段位", "排位", "成就",
+    "匹配", "人机", "单人", "好友", "举报", "封号", "外挂", "软件",
+    "读秒", "计时", "超时", "时间",
+]
+
+
+def _cluster_unmatched(rows, top=6):
+    """
+    把未命中评论按「具体名词/机制名」分组，每簇给条数与代表。
+
+    未命中的定义是"没命中任何类别词"，但里面往往仍包含可识别的具体名词
+    （老将、手柄、读秒……）。用这些锚点分组，能把「106 条未命中」
+    压缩成「几个方向」，让读者知道该往哪看。
+
+    没有命中任何锚点的，归入「其它」。
+    """
+    if not rows:
+        return []
+
+    anchors = sorted(UNMATCHED_ANCHORS, key=len, reverse=True)
+    clusters = {}
+    for d in rows:
+        text = (d.get("content") or "").lower()
+        hit = [a for a in anchors if a in text]
+        key = max(hit, key=len) if hit else "其它"
+        clusters.setdefault(key, []).append(d)
+
+    out = []
+    for anchor, items in sorted(clusters.items(), key=lambda kv: -len(kv[1]))[:top]:
+        best = max(items, key=lambda x: x.get("like", 0))
+        out.append({
+            "anchor": anchor,
+            "count": len(items),
+            "sample": (best.get("content") or "")[:60],
+            "date": (best.get("date") or "")[:10],
+        })
+    return out
 
 
 def analyze(details, extra_templates=None, domain=None):
@@ -189,6 +305,7 @@ def analyze(details, extra_templates=None, domain=None):
     rates = dual_rates(details)
     monthly = group_by_month(details, real_only=True)
     monthly_apparent = group_by_month(details, real_only=False)
+    trend = monthly_trend_test(monthly)
 
     real_neg = [d for d in details
                 if not d.get("is_template") and not d.get("is_recommend")]
@@ -203,22 +320,70 @@ def analyze(details, extra_templates=None, domain=None):
     ip_counter = Counter(d.get("ip") for d in details
                           if not d.get("is_template") and d.get("ip"))
 
+    # 近 30 天口径 —— 与月度口径并列给出。
+    # 月末月初时「最后一个自然月」可能只有几天数据，30 天滚动窗口更稳定。
+    recent = recent_window_stats(details, days=30)
+
     return {
         "meta": {
             "total_comments": len(details),
             "template_stats": tstats,
             "rates": rates,
+            "data_cutoff": _data_cutoff(details),
         },
         "topics": topics,
         "coverage": coverage,
         "monthly_real": monthly,
         "monthly_apparent": monthly_apparent,
+        "trend": trend,
+        "recent_window": recent,
         "top_liked": [
             {"date": d.get("date", "")[:10], "user": d.get("user", ""),
              "like": d.get("like", 0), "text": (d.get("content") or "")[:80]}
             for d in top_liked
         ],
         "ip_distribution": ip_counter.most_common(15),
+    }
+
+
+def _data_cutoff(details):
+    """数据里最新的日期 —— 用于标注"报告截至哪天"，避免读者误以为是今天"""
+    dates = sorted(d.get("date", "")[:10] for d in details if d.get("date"))
+    return dates[-1] if dates else ""
+
+
+def recent_window_stats(details, days=30):
+    """
+    近 N 天真实差评率（以数据最新日期为终点回溯）。
+
+    为什么要有这个：月度口径在月初会给出"本月只有 3 条评论、差评率 66%"
+    这种噪声。滚动窗口按天算，不依赖自然月边界。
+    """
+    real = [d for d in details if not d.get("is_template") and d.get("date")]
+    if not real:
+        return {"days": days, "total": 0, "bad": 0, "bad_rate": 0.0,
+                "bad_ci": (0.0, 0.0), "start": "", "end": "", "note": "无可用日期"}
+    dates = sorted(d.get("date", "")[:10] for d in real)
+    end = dates[-1]
+    try:
+        from datetime import datetime as _dt, timedelta as _td
+        end_d = _dt.strptime(end, "%Y-%m-%d")
+        start = (end_d - _td(days=days)).strftime("%Y-%m-%d")
+    except ValueError:
+        return {"days": days, "total": 0, "bad": 0, "bad_rate": 0.0,
+                "bad_ci": (0.0, 0.0), "start": "", "end": end, "note": "日期格式异常"}
+
+    window = [d for d in real if d.get("date", "")[:10] > start]
+    bad = sum(1 for d in window if not d.get("is_recommend"))
+    rate = bad / len(window) * 100 if window else 0.0
+    lo, hi = wilson_ci(bad, len(window))
+    note = ""
+    if len(window) < 30:
+        note = f"样本仅 {len(window)} 条，区间过宽，不宜单独下结论"
+    return {
+        "days": days, "total": len(window), "bad": bad,
+        "bad_rate": round(rate, 1), "bad_ci": (lo, hi),
+        "start": start, "end": end, "note": note,
     }
 
 
@@ -267,6 +432,7 @@ def _scan_output_for_identities(outdir, original_details):
 
     ID_KEYS = ("uid", "user", "ip")
     hits = []
+    unchecked = []      # 无法读取/检查的文件 —— 必须显式报告，不能静默跳过
 
     # Excel 的列名是"用户"，JSON 的键是"user" —— 统一归一化再判定
     KIND_ALIAS = {"用户": "昵称", "user": "昵称", "昵称": "昵称",
@@ -304,7 +470,9 @@ def _scan_output_for_identities(outdir, original_details):
                 try:
                     with open(path, encoding="utf-8") as f:
                         walk_json(json.load(f), path)
-                except Exception:
+                except Exception as e:  # noqa: BLE001
+                    # 检查不了 ≠ 没问题。记一条「无法检查」，让调用方显式提示。
+                    unchecked.append((path, f"JSON 读取失败: {e}"))
                     continue
 
             elif fn.endswith(".xlsx"):
@@ -342,7 +510,8 @@ def _scan_output_for_identities(outdir, original_details):
                                         check_value(row[i], kind, path)
                     finally:
                         wb.close()
-                except Exception:
+                except Exception as e:  # noqa: BLE001
+                    unchecked.append((path, f"Excel 读取失败: {e}"))
                     continue
 
             elif fn.endswith(".html"):
@@ -350,7 +519,8 @@ def _scan_output_for_identities(outdir, original_details):
                 try:
                     with open(path, encoding="utf-8") as f:
                         content = f.read()
-                except Exception:
+                except Exception as e:  # noqa: BLE001
+                    unchecked.append((path, f"HTML 读取失败: {e}"))
                     continue
                 for key, kind in (("uid", "UID"), ("user", "昵称"), ("ip", "IP属地")):
                     for m in re.finditer(
@@ -365,6 +535,9 @@ def _scan_output_for_identities(outdir, original_details):
         if k not in seen:
             seen.add(k)
             uniq.append((path, kind, value))
+    # 无法检查的文件也一并返回 —— 「检查不了」不能当成「没问题」
+    for path, why in unchecked:
+        uniq.append((path, "无法检查", why))
     return uniq
 
 
