@@ -89,6 +89,40 @@ def scan_files():
     return found
 
 
+def _looks_like_date_or_level_id(value, ctx):
+    """
+    判断一串 9-11 位数字是不是「日期 / 关卡 ID / 路径片段」而非用户 UID。
+
+    判据（任一成立即视为非 UID）：
+      · 紧邻 - 或 / 且形如 20260101 / 2026-01-01
+      · 出现在 level_id / out/ / examples/ 这类语境里
+      · 年份段在 2000-2099 之间且后面紧跟日期分隔符
+    """
+    # 日期：整串就是 20260101 / 2026-01-01 / 2026/01/01
+    # ⚠️ 必须锚定整串 —— 否则 240771434 的前 8 位会被当成日期
+    m = re.fullmatch(r"((?:19|20)\d{2})[-/]?(\d{2})[-/]?(\d{2})", value)
+    if m:
+        mo, d = int(m.group(2)), int(m.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return True
+    # 上下文里出现明确的日期
+    if re.search(r"(19|20)\d{2}[-/]\d{1,2}[-/]\d{1,2}", ctx):
+        return True
+    # 关卡 ID / 路径语境
+    if re.search(r"(level_id|level-id|out/|out\\\\|examples/|fixtures/|"
+                 r"千星奇域|stage_id|奇域)", ctx):
+        return True
+    # 常见关卡 ID 的形态：以 50 开头的 11 位（国服奇域 GUID 前缀）
+    # 这类数字在文档/命令示例里大量出现，且与 9 位用户 UID 位数不同
+    if len(value) == 11 and value.startswith("50"):
+        return True
+    # 形如 2026xxxxx（年份 + 4~5 位序号）—— 只认紧跟在时间语境后的
+    if re.match(r"^(19|20)\d{2}", value) and len(value) in (8, 9, 10, 11):
+        if re.search(r"(时间|日期|生成|截止|date|time|截止于|updated)", ctx, re.I):
+            return True
+    return False
+
+
 def check_xlsx(path, rel, uids, names, leaks):
     """
     检查 Excel 里的行级身份字段。
@@ -203,10 +237,14 @@ def main():
                 break
 
         # 4. 通用模式：裸的 9-11 位数字（可能是 uid）
-        #    排除哈希前缀（u_xxxxxxxxxx）与常见年份/ID 前缀
+        #
+        # 旧实现用「前缀白名单」跳过年份与关卡 ID（2026/2025/1567/5010）：
+        # 2027 年的日期会被误报，真实 UID 若恰好以这些前缀开头会被漏掉。
+        # 改成按上下文判断 —— 出现在日期/路径/关卡 ID 语境里的不算 UID。
         for m in re.finditer(r"(?<![0-9a-zA-Z_])([0-9]{9,11})(?![0-9a-zA-Z])", content):
             v = m.group(1)
-            if v.startswith(("2026", "2025", "2024", "2023", "1567", "5010")):
+            ctx = content[max(0, m.start() - 48):m.end() + 48]
+            if _looks_like_date_or_level_id(v, ctx):
                 continue
             leaks.append((rel, "疑似UID(9-11位)", v))
             break

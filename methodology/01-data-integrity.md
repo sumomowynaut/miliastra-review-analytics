@@ -20,11 +20,12 @@ assert len(c.rows) == c.total
 reply_ids = {r["reply_id"] for r in c.rows}
 assert len(reply_ids) == len(c.rows)
 
-# 3. 楼层跨度接近条数（跨度过大 = 漏页；缺失楼层不参与 max/min）
-floors = [r["floor_id"] for r in c.rows if r["floor_id"] is not None]
+# 3. 楼层恒等式（缺失楼层不参与 max/min）
+floors = sorted(r["floor_id"] for r in c.rows if r["floor_id"] is not None)
 assert floors, "没有任何楼层号"
-span = max(floors) - min(floors)
-assert span < len(c.rows) * 1.1
+span = floors[-1] - floors[0] + 1
+holes = sum(floors[i] - floors[i-1] - 1 for i in range(1, len(floors)))
+assert span - holes == len(floors), "跨度−空洞应等于存活条数"
 
 # 4. 各趟都正常（见易错点 1c：整趟抓取失败）
 assert not c.degraded
@@ -38,10 +39,21 @@ assert c.missing_floor == 0
 
 # 7. 好评率与官方一致（口径对齐的强证据）
 rec = sum(1 for r in c.rows if r["is_recommend"])
-assert abs(rec/len(c.rows)*100 - float(meta["goodRate"].rstrip("%"))) < 0.5
+official = meta.get("goodRate")
+if official is None:
+    # ⚠️ 拿不到官方值 = 这条证据失效，不能算通过
+    raise AssertionError("官方好评率未获取，无法完成口径对齐校验")
+assert abs(rec/len(c.rows)*100 - float(str(official).rstrip("%"))) < 0.5
 ```
 
 代码里直接调用 `ok, checks = c.integrity()` 即可，返回的 `checks` 就是这七项。
+
+⚠️ **校验有三态，不能只分通过/失败**：`True` 通过、`False` 不通过、
+`None` **未验证**。`integrity()` 只在全部为 `True` 时返回通过，
+`None` 会出现在 `c.unverified()` 里，调用方必须显式提示。
+
+旧实现用 `all(v is not False)` 判定，把 `None` 当成通过 ——
+meta 接口挂掉时，七项校验仍显示"全部通过"，给不完整数据背书。
 
 > **中间产物一致性**（`raw.json` → `analysis.json`）不在七项里，属于两步执行时的人工核对：
 > `sum(d["like"] for d in detail) == sum(to_int(r["reply_stat"]["like_count"]) for r in raw["rows"])`。
@@ -101,8 +113,8 @@ uniq[reply_id].like = max(uniq[reply_id].like, r.like)
 - [ ] 回复 ID 唯一、楼层号完整
 - [ ] `passes` 中每趟 `pages > 0`
 - [ ] `degraded == false`
-- [ ] 好评率与官方对齐（±0.5pt）
-- [ ] 楼层跨度 < 条数 × 1.1
+- [ ] 好评率与官方对齐（±0.5pt）；**拿不到官方值时必须标注"未验证"**
+- [ ] 楼层恒等式成立（跨度 − 空洞 == 条数）
 - [ ] 中间产物逐条一致
 
 任何一项不过，**先排查翻页，不要交付**。

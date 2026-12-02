@@ -54,12 +54,34 @@ jobs:
           python scripts/check_leaks.py
 
       - name: 确认数据产出未被提交
+        # ⚠️ 旧实现有两个问题，导致这条守卫永远不会失败：
+        #   1. actions/checkout 默认浅克隆，HEAD~1 常常不存在
+        #   2. 失败分支没有兜底，git 报错时 if 条件为假 → 直接打印「通过」
+        # 现在：显式取完整历史，且任何 git 错误都视为失败。
         run: |
+          set -euo pipefail
+          git fetch --unshallow 2>/dev/null || git fetch --depth=50 origin "${{ github.ref }}" || true
+
           BASE="${{ github.event.before }}"
           if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            BASE="HEAD~1"
+            if git rev-parse HEAD~1 >/dev/null 2>&1; then
+              BASE="HEAD~1"
+            else
+              echo "⚠️ 无法确定基线提交（首次提交），改为检查全量索引"
+              BASE=""
+            fi
           fi
-          if git diff --name-only "$BASE" HEAD | grep -E '^(out|data)/' ; then
-            echo "❌ 数据产出目录被提交了"; exit 1
+
+          if [ -n "$BASE" ]; then
+            CHANGED=$(git diff --name-only "$BASE" HEAD)
+          else
+            CHANGED=$(git ls-files)
+          fi
+
+          echo "检查的文件范围：$(echo "$CHANGED" | wc -l) 个"
+          if echo "$CHANGED" | grep -qE '^(out|data)/'; then
+            echo "❌ 数据产出目录被提交了："
+            echo "$CHANGED" | grep -E '^(out|data)/'
+            exit 1
           fi
           echo "✅ 无数据产出入库"

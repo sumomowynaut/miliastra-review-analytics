@@ -123,10 +123,28 @@ def classify_templates(details, extra_templates=None, min_count=8,
     return template_set, stats
 
 
+def wilson_ci(k, n, z=1.96):
+    """
+    Wilson 95% 置信区间，返回 (下界%, 上界%)。
+
+    为什么需要：单个比率是点估计。n=30 时，一个 50% 的比率
+    95% 区间是 33%~67% —— 宽 34pt，几乎无法支撑任何比较。
+    报告里给出区间，读者才能判断"两个月的差评率是否真的有差别"。
+    """
+    import math
+    if not n:
+        return (0.0, 0.0)
+    p = k / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    m = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return (round(max(0.0, c - m) * 100, 1), round(min(1.0, c + m) * 100, 1))
+
+
 def dual_rates(details):
     """
     双口径统计 —— 表观（对齐官方）与真实（用于结论）。
-    报告时两个都要给。
+    报告时两个都要给，并附 95% 置信区间。
     """
     def rate(rows, key):
         if not rows:
@@ -137,25 +155,65 @@ def dual_rates(details):
     real = [d for d in details if not d.get("is_template")]
     real_good = rate(real, "is_recommend")
 
+    real_good_n = sum(1 for r in real if r.get("is_recommend"))
+    app_good_n = sum(1 for r in details if r.get("is_recommend"))
+
     return {
         "apparent": {
             "total": len(details),
             "good_rate": apparent_good,
             "bad_rate": 100 - apparent_good,
+            "good_ci": wilson_ci(app_good_n, len(details)),
+            "bad_ci": wilson_ci(len(details) - app_good_n, len(details)),
         },
         "real": {
             "total": len(real),
             "good_rate": real_good,
             "bad_rate": 100 - real_good,
+            "good_ci": wilson_ci(real_good_n, len(real)),
+            "bad_ci": wilson_ci(len(real) - real_good_n, len(real)),
         },
         "delta_bad_rate": (100 - real_good) - (100 - apparent_good),
     }
 
 
+def cochran_armitage(counts, totals):
+    """
+    Cochran-Armitage 趋势检验（等间距得分）。
+
+    用于判断「差评率是否随月份单调变化」，比首末两点相减稳健得多：
+    它把中间月份的信息也用上，且给出显著性。
+
+    返回 (z, p)。样本不足或比例退化时返回 (0.0, 1.0)。
+    """
+    import math
+    k = len(counts)
+    if k < 2 or sum(totals) == 0:
+        return (0.0, 1.0)
+    scores = list(range(k))
+    N = sum(totals)
+    R = sum(counts)
+    p = R / N
+    if p in (0.0, 1.0):
+        return (0.0, 1.0)
+    num = sum(s * (c - t * p) for s, c, t in zip(scores, counts, totals))
+    var = p * (1 - p) * (
+        sum(t * s * s for t, s in zip(totals, scores))
+        - sum(t * s for t, s in zip(totals, scores)) ** 2 / N
+    )
+    if var <= 0:
+        return (0.0, 1.0)
+    z = num / math.sqrt(var)
+    pval = math.erfc(abs(z) / math.sqrt(2))
+    return (round(z, 2), float(f"{pval:.3g}"))
+
+
 def group_by_month(details, real_only=True):
     """
-    按月分组，返回双口径的绝对量与占比。
-    绝对量与占比必须并排 —— 占比会被分母稀释（见 04-trend-pitfalls.md）
+    按月分组，返回双口径的绝对量与占比，并附 95% 置信区间。
+
+    绝对量与占比必须并排 —— 占比会被分母稀释（见 04-trend-pitfalls.md）。
+    CI 也必须给 —— 没有区间时，读者无法判断两个月的差异是否真实。
     """
     buckets = {}
     for d in details:
@@ -174,13 +232,46 @@ def group_by_month(details, real_only=True):
     # 缺日期的行归到 unknown，排在最前 —— 不能让它冒充「最近一个月」
     for month in sorted(buckets, key=lambda m: (m != "unknown", m)):
         b = buckets[month]
+        lo, hi = wilson_ci(b["bad"], b["total"])
         rows.append({
             "month": month,
             "total": b["total"],
             "good": b["good"],
             "bad": b["bad"],
             "bad_pct": b["bad"] / b["total"] * 100 if b["total"] else 0,
+            "bad_ci": (lo, hi),
             "good_pct": b["good"] / b["total"] * 100 if b["total"] else 0,
             "sample_note": "" if b["total"] >= 30 else f"样本不足({b['total']})",
         })
+
+    # 相邻月 CI 是否重叠 —— 全部重叠时不能说「逐月恶化」
+    for i in range(1, len(rows)):
+        prev, cur = rows[i - 1], rows[i]
+        if prev["month"] == "unknown" or cur["month"] == "unknown":
+            cur["ci_overlap_prev"] = None
+            continue
+        cur["ci_overlap_prev"] = not (cur["bad_ci"][0] > prev["bad_ci"][1]
+                                      or prev["bad_ci"][0] > cur["bad_ci"][1])
     return rows
+
+
+def monthly_trend_test(monthly_rows):
+    """
+    对月度真实差评率做趋势检验，返回 {z, p, note}。
+
+    只看首末两点的差值不足以支撑「在恶化」——中间可能反复。
+    趋势检验把每个月都用上，给出一个显著性水平。
+    """
+    rows = [r for r in monthly_rows if r.get("month") != "unknown"]
+    if len(rows) < 2:
+        return {"z": 0.0, "p": 1.0, "note": "月份不足，未做趋势检验"}
+    z, p = cochran_armitage([r["bad"] for r in rows], [r["total"] for r in rows])
+    overlaps = [r for r in rows[1:] if r.get("ci_overlap_prev")]
+    if p < 0.05:
+        note = (f"Cochran-Armitage 趋势检验 z={z}, p={p}：趋势显著")
+    else:
+        note = (f"Cochran-Armitage 趋势检验 z={z}, p={p}：趋势不显著，"
+                f"不宜表述为「持续恶化」")
+    if overlaps:
+        note += f"；但相邻月 95% 置信区间有 {len(overlaps)} 处重叠，逐月比较不足以单独下结论"
+    return {"z": z, "p": p, "note": note}

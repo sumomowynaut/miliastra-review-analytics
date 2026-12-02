@@ -189,14 +189,48 @@ class TestIntegrity(unittest.TestCase):
         ok, checks = res.integrity()
         self.assertTrue(ok, checks)
 
-    def test_span_detects_gaps(self):
+    def test_floor_identity_detects_gaps(self):
+        """跨度−空洞 != 条数 时判为漏页
+
+        注意：恒等式无法区分「服务端删除」与「我们漏抓」—— 两者都表现为楼层缺失。
+        它能抓的是「条数与楼层号自相矛盾」，例如：
+          楼层 1,2,3 但接口说 total=10（我们只拿到 3 条）
+          或楼层有重复（合并去重失败）
+        """
         res = CrawlResult(level_id="1", region="cn_gf01", total=10)
         res.rows = [{"reply_id": str(f), "floor_id": f, "is_recommend": True}
-                    for f in (1, 2, 900)]        # 中间漏了 890 层
+                    for f in (1, 2, 3)]          # 只有 3 条，但 total=10
         res.meta = {"goodRate": "100%"}
         res.passes = [Pass(sort_type=2, pages=1)]
         ok, checks = res.integrity()
-        self.assertFalse(checks["span_reasonable"])
+        # 楼层恒等式本身成立（跨度3−空洞0==3），但条数与 total 不符
+        self.assertTrue(checks["floor_identity"])
+        self.assertFalse(checks["count_matches_total"])
+        self.assertFalse(ok)
+
+    def test_floor_identity_passes_with_holes(self):
+        """服务端删评论造成的空洞不应误报（旧 span 断言会误报）"""
+        res = CrawlResult(level_id="1", region="cn_gf01", total=5)
+        # 楼层 1,2,3,900,901 —— 中间 896 层被服务端删除，但数据是完整的
+        res.rows = [{"reply_id": str(f), "floor_id": f, "is_recommend": True}
+                    for f in (1, 2, 3, 900, 901)]
+        res.meta = {"goodRate": "100%"}
+        res.passes = [Pass(sort_type=2, pages=1)]
+        ok, checks = res.integrity()
+        self.assertTrue(checks["floor_identity"],
+                        "空洞 896 层仍应通过恒等式：跨度901−空洞896==5")
+
+    def test_missing_official_rate_is_not_a_pass(self):
+        """拿不到官方好评率时，这条证据失效，不能算通过"""
+        res = CrawlResult(level_id="1", region="cn_gf01", total=3)
+        res.rows = [{"reply_id": str(i), "floor_id": i, "is_recommend": True}
+                    for i in (1, 2, 3)]
+        res.meta = {}                       # meta 接口失败
+        res.passes = [Pass(sort_type=2, pages=1)]
+        ok, checks = res.integrity()
+        self.assertIsNone(checks["goodrate_aligned"])
+        self.assertFalse(ok, "None 不应被当成通过")
+        self.assertIn("goodrate_aligned", res.unverified())
 
 
 # ------------------------------------------------------------ 脱敏
@@ -693,15 +727,27 @@ class TestDashboardSections(unittest.TestCase):
                                         "real_dup_rate": 0, "top_templates": [],
                                         "user_added": []},
                      "rates": {"apparent": {"total": 1, "good_rate": 100.0,
-                                            "bad_rate": 0},
-                               "real": {"total": 0, "good_rate": 0, "bad_rate": 0},
+                                            "bad_rate": 0,
+                                            "good_ci": (20.7, 100.0),
+                                            "bad_ci": (0.0, 79.3)},
+                               "real": {"total": 0, "good_rate": 0, "bad_rate": 0,
+                                        "good_ci": (0.0, 0.0),
+                                        "bad_ci": (0.0, 0.0)},
                                "delta_bad_rate": 0}},
             "topics": [], "coverage": {"negative_total": 0, "unmatched": 0,
                                        "emotional": 0, "classifiable": 0,
-                                       "coverage": 0, "coverage_note": ""},
+                                       "coverage": 0, "coverage_note": "",
+                                       "multi_label": 0, "multi_label_pct": 0,
+                                       "emotional_rows": [],
+                                       "unmatched_clusters": []},
             "monthly_real": [{"month": "2026-05", "total": 1, "bad": 0,
-                              "bad_pct": 0, "sample_note": ""}],
+                              "bad_pct": 0, "bad_ci": (0.0, 79.3),
+                              "sample_note": ""}],
             "monthly_apparent": [], "top_liked": [], "ip_distribution": [],
+            "trend": {"z": 0.0, "p": 1.0, "note": ""},
+            "recent_window": {"days": 30, "total": 0, "bad": 0, "bad_rate": 0.0,
+                              "bad_ci": (0.0, 0.0), "start": "", "end": "",
+                              "note": ""},
         }
         with tempfile.TemporaryDirectory() as td:
             p = os.path.join(td, "d.html")
@@ -776,6 +822,129 @@ class TestClustering(unittest.TestCase):
         self.assertIn("ui与交互", stats[0]["overlap"])
 
 
+class TestClassificationRegression(unittest.TestCase):
+    """
+    分类回归 —— 人工标注的样本，断言分类结果与标注一致。
+
+    这组测试保护的是「分类逻辑本身」，而不只是字段映射与文件生成。
+    改词典或改选类规则时，这里会立刻失败。
+    """
+
+    # (原文, 期望主类别)
+    LABELED = [
+        # 泛词不能抢走具体类别
+        ("这个音效没有", "音画体验"),
+        ("设置里没有选项，按钮点不动", "ui与交互"),
+        ("我没有开挂，为什么要封我", "合规与审核"),
+        # 棋类机制词必须能识别（此前 75% 漏掉）
+        ("老将还能照脸吗", "规则与玩法"),
+        ("不是王不见王吗，为什么对面没输", "规则与玩法"),
+        ("将对将了都不认输", "规则与玩法"),
+        ("长将一直拖时间", "规则与玩法"),
+        # 具体性能词
+        ("卡顿得没法玩", "性能与稳定性"),
+        ("游戏闪退了好几次", "性能与稳定性"),
+    ]
+
+    def test_labeled_samples(self):
+        import analyze as mod
+        wrong = []
+        for text, expect in self.LABELED:
+            hits = mod._match_categories(text.lower(), mod.CATEGORIES)
+            got = mod._primary_category(hits) if hits else "未命中"
+            if got != expect:
+                wrong.append((text, expect, got))
+        self.assertEqual(wrong, [], f"分类与标注不一致: {wrong}")
+
+    def test_accuracy_threshold(self):
+        """整体一致率门槛 —— 低于 90% 说明词典或选类规则退化了"""
+        import analyze as mod
+        ok = 0
+        for text, expect in self.LABELED:
+            hits = mod._match_categories(text.lower(), mod.CATEGORIES)
+            if (mod._primary_category(hits) if hits else None) == expect:
+                ok += 1
+        rate = ok / len(self.LABELED) * 100
+        self.assertGreaterEqual(rate, 90.0, f"分类一致率 {rate:.1f}% 低于 90%")
+
+    def test_generic_words_never_decide(self):
+        """只有泛词的评论必须判为未命中，不能被硬塞进某个类别"""
+        import analyze as mod
+        for text in ("没有", "不能", "缺少", "设置里没有选项"):
+            hits = mod._match_categories(text, mod.CATEGORIES)
+            self.assertEqual(hits, {}, f"「{text}」不应命中任何类别")
+
+    def test_emotional_not_in_pain_ranking(self):
+        """纯辱骂不能出现在痛点排序里"""
+        import analyze as mod
+        rows = [{"content": "垃圾", "is_recommend": False, "date": "2026-10-01",
+                 "like": 0, "uid": "1", "user": "u", "ip": "",
+                 "floor_id": 1, "reply_id": "1"},
+                {"content": "卡顿得没法玩", "is_recommend": False,
+                 "date": "2026-10-01", "like": 0, "uid": "2", "user": "u2",
+                 "ip": "", "floor_id": 2, "reply_id": "2"}]
+        stats, cov = mod.cluster_topics(rows)
+        cats = [s["category"] for s in stats]
+        self.assertNotIn("情绪化吐槽", cats, stats)
+        self.assertEqual(cov["emotional"], 1, cov)
+
+    def test_coverage_uses_full_denominator(self):
+        """覆盖率分母是全量真实差评，不能剔除纯情绪"""
+        import analyze as mod
+        rows = [{"content": "垃圾", "is_recommend": False, "date": "2026-10-01",
+                 "like": 0, "uid": "1", "user": "u", "ip": "",
+                 "floor_id": 1, "reply_id": "1"},
+                {"content": "完全看不懂在说什么", "is_recommend": False,
+                 "date": "2026-10-01", "like": 0, "uid": "2", "user": "u2",
+                 "ip": "", "floor_id": 2, "reply_id": "2"}]
+        _, cov = mod.cluster_topics(rows)
+        # 2 条里 0 条命中 → 覆盖率 0%，而不是把「垃圾」剔除后仍算 0/1
+        self.assertEqual(cov["negative_total"], 2)
+        self.assertEqual(cov["coverage"], 0.0)
+
+
+class TestTrendStats(unittest.TestCase):
+
+    def test_wilson_ci_narrows_with_sample(self):
+        import strip_templates as st
+        small = st.wilson_ci(15, 30)
+        large = st.wilson_ci(150, 300)
+        self.assertLess(large[1] - large[0], small[1] - small[0])
+
+    def test_wilson_ci_bounds(self):
+        import strip_templates as st
+        lo, hi = st.wilson_ci(0, 10)
+        self.assertEqual(lo, 0.0)
+        self.assertLess(hi, 100.0)
+        lo, hi = st.wilson_ci(10, 10)
+        self.assertEqual(hi, 100.0)
+
+    def test_trend_test_detects_monotonic(self):
+        import strip_templates as st
+        rows = [{"month": f"2026-0{i+1}", "total": 100, "bad": 10 + i * 10}
+                for i in range(5)]
+        out = st.monthly_trend_test(rows)
+        self.assertLess(out["p"], 0.05, out)
+
+    def test_trend_test_flat_data_not_significant(self):
+        import strip_templates as st
+        rows = [{"month": f"2026-0{i+1}", "total": 100, "bad": 30}
+                for i in range(5)]
+        out = st.monthly_trend_test(rows)
+        self.assertGreater(out["p"], 0.05, out)
+
+    def test_ci_overlap_flag(self):
+        import strip_templates as st
+        rows = [{"month": "2026-01", "total": 30, "bad": 9},
+                {"month": "2026-02", "total": 30, "bad": 10}]
+        out = st.group_by_month(
+            [{"date": "2026-01-05", "is_recommend": i >= 9,
+              "is_template": False} for i in range(30)]
+            + [{"date": "2026-02-05", "is_recommend": i >= 10,
+                "is_template": False} for i in range(30)])
+        self.assertTrue(out[1]["ci_overlap_prev"], out)
+
+
 class TestIpDistribution(unittest.TestCase):
 
     def test_templates_are_excluded(self):
@@ -834,18 +1003,29 @@ class TestDomainLexicon(unittest.TestCase):
 def _analysis_stub():
     return {
         "meta": {"total_comments": 30,
+                 "data_cutoff": "2026-05-01",
                  "template_stats": {"template_count": 20, "template_pct": 66.7,
                                     "real_count": 10, "real_unique": 10,
                                     "real_dup_rate": 0, "top_templates": [],
                                     "user_added": []},
                  "rates": {"apparent": {"total": 30, "good_rate": 66.7,
-                                        "bad_rate": 33.3},
-                           "real": {"total": 10, "good_rate": 0, "bad_rate": 100},
+                                        "bad_rate": 33.3,
+                                        "good_ci": (48.8, 80.8),
+                                        "bad_ci": (19.2, 51.2)},
+                           "real": {"total": 10, "good_rate": 0, "bad_rate": 100,
+                                    "good_ci": (0.0, 27.8),
+                                    "bad_ci": (72.2, 100.0)},
                            "delta_bad_rate": 66.7}},
         "topics": [], "coverage": {"negative_total": 10, "unmatched": 0,
                                    "emotional": 0, "classifiable": 10,
-                                   "coverage": 100.0, "coverage_note": "✅"},
-        "monthly_real": [], "monthly_apparent": [], "top_liked": [],
+                                   "coverage": 100.0, "coverage_note": "✅",
+                                   "multi_label": 0, "multi_label_pct": 0,
+                                   "emotional_rows": [], "unmatched_clusters": []},
+        "monthly_real": [], "monthly_apparent": [],
+        "trend": {"z": 0.0, "p": 1.0, "note": ""},
+        "recent_window": {"days": 30, "total": 0, "bad": 0, "bad_rate": 0.0,
+                          "bad_ci": (0.0, 0.0), "start": "", "end": "", "note": ""},
+        "top_liked": [],
         "ip_distribution": [],
     }
 

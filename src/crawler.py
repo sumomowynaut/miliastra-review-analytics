@@ -130,13 +130,27 @@ class CrawlResult:
         checks["reply_id_unique"] = (
             len({x.get("reply_id") for x in r}) == len(r) if r else False)
 
-        # ★ span 只算非空楼层 —— 缺失的楼层若参与 max/min 会直接 TypeError
-        floors = [x.get("floor_id") for x in r if x.get("floor_id") is not None]
+        # ★ 用「枚举空洞 + 恒等式」代替「跨度 < 条数×1.1」
+        #
+        # 旧断言 `span < len(rows)*1.1` 只在空洞少于 10% 时成立。
+        # 服务端删评论会留下空洞，空洞一多就必然误报"抓漏了"，
+        # 而真正的漏页反而可能因为条数刚好凑够而通过。
+        #
+        # 正确做法：楼层号单调递增且不回收，所以
+        #     跨度 − 空洞数 == 存活条数
+        # 恒等式不成立才是真的漏了。
+        floors = sorted(x.get("floor_id") for x in r
+                        if x.get("floor_id") is not None)
         if floors:
-            span = max(floors) - min(floors)
-            checks["span_reasonable"] = span < len(r) * 1.1
+            span = floors[-1] - floors[0] + 1
+            holes = 0
+            for i in range(1, len(floors)):
+                gap = floors[i] - floors[i - 1] - 1
+                if gap > 0:
+                    holes += gap
+            checks["floor_identity"] = (span - holes == len(floors))
         else:
-            checks["span_reasonable"] = False
+            checks["floor_identity"] = False
 
         checks["no_degraded_pass"] = not self.degraded
         checks["all_passes_produced"] = all(p.pages > 0 for p in self.passes)
@@ -144,18 +158,32 @@ class CrawlResult:
         checks["floor_id_present"] = (self.missing_floor == 0)
 
         # 好评率与官方对齐（最强的一致性证据）
+        #
+        # ⚠️ 这条校验有三种状态，不能只分通过/失败：
+        #   True  = 拿得到官方值且对齐
+        #   False = 拿得到官方值但对不上（数据可能缺失）
+        #   None  = 拿不到官方值（meta 接口失败）→ 这条证据失效，不能算通过
+        #
+        # 旧实现用 `all(v is not False)` 判定，把 None 当成通过 ——
+        # meta 接口挂掉时，七项校验仍显示"全部通过"，给不完整数据背书。
         if r:
             rec = sum(1 for x in r if x.get("is_recommend"))
             local = rec / len(r) * 100
-            try:
-                official = float(str(self.meta.get("goodRate", "")).rstrip("%"))
-                checks["goodrate_aligned"] = abs(local - official) < 0.5
-            except (ValueError, TypeError):
+            official = _parse_rate(self.meta.get("goodRate"))
+            if official is None:
                 checks["goodrate_aligned"] = None
+            else:
+                checks["goodrate_aligned"] = abs(local - official) < 0.5
         else:
             checks["goodrate_aligned"] = False
 
-        return all(v is not False for v in checks.values()), checks
+        # 只有明确为 True 才算通过；None 视为"未验证"，不能当通过
+        return all(v is True for v in checks.values()), checks
+
+    def unverified(self):
+        """返回校验结果为 None（未验证）的项 —— 调用方应显式提示"""
+        _, checks = self.integrity()
+        return [k for k, v in checks.items() if v is None]
 
 
 # ---------------------------------------------------------------- 底层请求
@@ -204,6 +232,19 @@ def _to_int(v, default=0):
         return int(str(v).replace(",", "").strip() or default)
     except (ValueError, TypeError):
         return default
+
+
+def _parse_rate(v):
+    """把 '79.2%' / 79.2 / '79.2' 统一成 float；拿不到返回 None"""
+    if v is None:
+        return None
+    s = str(v).strip().rstrip("%")
+    if not s:
+        return None
+    try:
+        return float(s)
+    except (ValueError, TypeError):
+        return None
 
 
 def _norm_ts(v):

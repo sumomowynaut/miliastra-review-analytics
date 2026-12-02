@@ -61,7 +61,9 @@ def build_excel(analysis, details, out_path, level_id="", title="",
     ws["A1"] = f"千星奇域 {level_id} 数据报告"
     ws["A1"].font = TITLE
     ws.merge_cells("A1:I1")
-    ws["A2"] = f"{title}  |  生成时间 {datetime.now():%Y-%m-%d %H:%M}"
+    cutoff = r.get("data_cutoff") or ""
+    ws["A2"] = (f"{title}  |  数据截止 {cutoff or '未知'}"
+                f"  |  生成时间 {datetime.now():%Y-%m-%d %H:%M}")
     ws["A2"].font = Font(name=FONT, size=9, color="808080")
     ws.merge_cells("A2:I2")
 
@@ -70,9 +72,22 @@ def build_excel(analysis, details, out_path, level_id="", title="",
             [26, 18, 18, 14, 46])
     row += 1
     ap, rl = rates["apparent"], rates["real"]
+
+    # 「与官方公布值对齐」只在真的比对过时才说 —— 与看板保持同一套判定
+    official = _fmt_rate((meta or {}).get("goodRate"))
+    if not official:
+        good_note = "官方值未获取，无法校验"
+    else:
+        try:
+            gap = abs(ap["good_rate"] - float(official.rstrip("%")))
+            good_note = (f"与官方 {official} 一致" if gap < 0.5
+                         else f"官方 {official}，差 {ap['good_rate']-float(official.rstrip('%')):+.1f}pt")
+        except ValueError:
+            good_note = "官方值格式异常，无法校验"
+
     for label, ak, rk, note in [
         ("总评论数", "total", "total", "表观含系统模板语"),
-        ("好评率(%)", "good_rate", "good_rate", "表观口径与官方公布值对齐"),
+        ("好评率(%)", "good_rate", "good_rate", good_note),
         ("差评率(%)", "bad_rate", "bad_rate", "★ 真实差评率才是体验结论依据"),
     ]:
         _row(ws, row, [label, ap[ak], rl[rk],
@@ -188,21 +203,44 @@ def build_excel(analysis, details, out_path, level_id="", title="",
     ws4["A1"].font = TITLE
     ws4.merge_cells("A1:H1")
     _header(ws4, 3, ["月份", "真实总数", "真实差评数", "真实差评占比(%)",
-                     "表观总数", "表观差评占比(%)", "样本提示", ""],
-            [12, 12, 14, 18, 12, 18, 16, 8])
+                     "95%CI", "表观总数", "表观差评占比(%)", "样本提示"],
+            [12, 12, 14, 18, 16, 12, 18, 20])
     row = 4
     ap_map = {m["month"]: m for m in analysis.get("monthly_apparent", [])}
     for m in analysis.get("monthly_real", []):
         am = ap_map.get(m["month"], {})
+        ci = m.get("bad_ci") or (0, 0)
+        note = m.get("sample_note") or "—"
+        if m.get("ci_overlap_prev"):
+            note = (note + " 与上月区间重叠").strip()
         _row(ws4, row, [m["month"], m["total"], m["bad"], round(m["bad_pct"], 1),
-                        am.get("total", ""), round(am.get("bad_pct", 0), 1),
-                        m.get("sample_note", "") or "—", ""])
+                        f"{ci[0]}–{ci[1]}%",
+                        am.get("total", ""), round(am.get("bad_pct", 0), 1), note])
         row += 1
     row += 1
     c = ws4.cell(row=row, column=1,
-                 value="⚠️ 占比会被分母稀释 —— 差评绝对量与占比必须并排看。样本量 < 30 的分组不可用于结论。")
+                 value="⚠️ 占比会被分母稀释 —— 差评绝对量与占比必须并排看。"
+                       "样本量 < 30 的分组不可用于结论；区间重叠的两月差异不显著。")
     c.font = WARN
-    ws4.merge_cells(start_row=row, start_column=1, end_row=row, end_column=7)
+    ws4.merge_cells(start_row=row, start_column=1, end_row=row, end_column=8)
+    row += 2
+    tr = analysis.get("trend") or {}
+    if tr.get("note"):
+        c = ws4.cell(row=row, column=1, value="趋势检验：" + tr["note"])
+        c.font = T_FONT
+        c.alignment = Alignment(wrap_text=True)
+        ws4.merge_cells(start_row=row, start_column=1, end_row=row, end_column=8)
+        row += 2
+    rw = analysis.get("recent_window") or {}
+    if rw.get("total"):
+        c = ws4.cell(row=row, column=1,
+                     value=f"近 {rw['days']} 天（{rw['start']} ~ {rw['end']}）："
+                           f"真实差评 {rw['bad']}/{rw['total']} = {rw['bad_rate']}%，"
+                           f"95%CI {rw['bad_ci'][0]}–{rw['bad_ci'][1]}%"
+                           + (f"。{rw['note']}" if rw.get("note") else ""))
+        c.font = T_FONT
+        c.alignment = Alignment(wrap_text=True)
+        ws4.merge_cells(start_row=row, start_column=1, end_row=row, end_column=8)
 
     # ---------------------------------------------------- 5. 主题统计
     ws5 = wb.create_sheet("主题统计")
@@ -213,26 +251,60 @@ def build_excel(analysis, details, out_path, level_id="", title="",
     ws5["A2"] = (f"差评总数 {cov.get('negative_total', 0)} | "
                  f"词典覆盖率 {cov.get('coverage', 0):.1f}% {cov.get('coverage_note', '')}")
     ws5["A2"].font = T_FONT
-    _header(ws5, 4, ["痛点类别", "条数", "占差评比(%)", "代表评论1", "代表评论2", "代表评论3"],
-            [18, 10, 14, 34, 34, 34])
+    _header(ws5, 4, ["痛点类别", "条数", "占差评比(%)", "共现类别",
+                     "代表评论1", "代表评论2"],
+            [18, 10, 14, 24, 34, 34])
     row = 5
     for t in analysis.get("topics", []):
         s = t.get("samples", [])
         _row(ws5, row, [
             t["category"], t["count"], round(t["pct_of_negative"], 1),
+            "、".join(t.get("overlap") or []),
             s[0]["text"] if len(s) > 0 else "",
             s[1]["text"] if len(s) > 1 else "",
-            s[2]["text"] if len(s) > 2 else "",
         ])
         row += 1
-    if cov.get("unmatched"):
+
+    # 多标签说明
+    ml = cov.get("multi_label", 0)
+    if ml:
         row += 1
         c = ws5.cell(row=row, column=1,
-                     value=f"未命中 {cov['unmatched']} 条（人工复核样例）")
+                     value=f"多标签：{ml} 条（{cov.get('multi_label_pct', 0):.1f}%）"
+                           f"评论命中多个类别，各类别条数相加会超过真实差评总数")
+        c.font = T_FONT
+        ws5.merge_cells(start_row=row, start_column=1, end_row=row, end_column=6)
+
+    # 情绪化吐槽单列
+    emo = cov.get("emotional_rows") or []
+    if emo:
+        row += 2
+        c = ws5.cell(row=row, column=1,
+                     value=f"纯情绪差评 {sum(e['count'] for e in emo)} 条（无具体产品信息，未计入痛点排序）")
+        c.font = BOLD
+        row += 1
+        for e in emo:
+            _row(ws5, row, [e["category"], e["count"],
+                            round(e["pct_of_negative"], 1), "", "", ""])
+            row += 1
+
+    if cov.get("unmatched"):
+        row += 2
+        c = ws5.cell(row=row, column=1,
+                     value=f"未命中 {cov['unmatched']} 条（覆盖率 {cov.get('coverage', 0):.1f}%）"
+                           f"—— 按可识别的具体名词分组，便于判断该补哪些词")
         c.font = WARN
         row += 1
+        clusters = cov.get("unmatched_clusters") or []
+        if clusters:
+            _header(ws5, row, ["锚点词", "条数", "", "", "代表评论", ""],
+                    [18, 10, 14, 24, 34, 34])
+            row += 1
+            for cl in clusters:
+                _row(ws5, row, [cl["anchor"], cl["count"], "", "", cl["sample"], ""])
+                row += 1
         for u in cov.get("unmatched_samples", []):
-            _row(ws5, row, ["", "", "", u["date"], u["text"], ""])
+            _row(ws5, row, ["", "", "", "", u["text"], ""])
             row += 1
 
     # ---------------------------------------------------- 6. 地域分布
@@ -287,14 +359,41 @@ def build_excel(analysis, details, out_path, level_id="", title="",
     return out_path
 
 
-def verify_excel(path, expect_sheets=7):
-    """交付前校验 —— 实际重新打开检查"""
+EXPECTED_SHEETS = [
+    "概览", "模板剥离分析", "评论明细", "月度趋势", "主题统计", "地域分布", "方法论与日志",
+]
+
+
+def verify_excel(path, expect_sheets=None):
+    """
+    交付前校验 —— 实际重新打开检查。
+
+    expect_sheets:
+      None（默认）= 只检查「必须存在的表」都在，允许以后新增
+      整数        = 严格等于该数量（旧行为）
+      列表        = 必须包含这些表名
+
+    旧实现写死 `expect_sheets=7`，加一张表就会误报失败；
+    同时它只数数量不认表名，把 7 张表换成任意 7 张也能通过。
+    """
     from openpyxl import load_workbook
     wb = load_workbook(path)
     try:
         issues = []
-        if len(wb.sheetnames) != expect_sheets:
-            issues.append(f"工作表数量 {len(wb.sheetnames)} != {expect_sheets}")
+        names = wb.sheetnames
+
+        if expect_sheets is None:
+            missing = [s for s in EXPECTED_SHEETS if s not in names]
+            if missing:
+                issues.append(f"缺少工作表: {missing}")
+        elif isinstance(expect_sheets, int):
+            if len(names) != expect_sheets:
+                issues.append(f"工作表数量 {len(names)} != {expect_sheets}")
+        else:
+            missing = [s for s in expect_sheets if s not in names]
+            if missing:
+                issues.append(f"缺少工作表: {missing}")
+
         for ws in wb.worksheets:
             if ws.max_row < 2:
                 issues.append(f"{ws.title} 为空")
