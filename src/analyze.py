@@ -245,6 +245,12 @@ def cluster_topics(negative_rows, domain=None, categories=None):
             {"date": u.get("date", "")[:10], "text": (u.get("content") or "")[:60]}
             for u in unmatched[:5]
         ],
+        # 全部未命中原文 —— 供 scripts/suggest_lexicon.py 提取词典候选。
+        # 仅保留正文与日期，不含身份字段。
+        "unmatched_texts": [
+            {"date": u.get("date", "")[:10], "text": u.get("content") or ""}
+            for u in unmatched
+        ],
     }
 
 

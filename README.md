@@ -88,6 +88,50 @@ Excel 包含概览、模板剥离分析、评论明细、月度趋势、痛点�
 
 评论正文保留原文，对外发布前需评估使用场景。需要真实身份时传入 `--keep-identities`，终端会输出警告，此时产出不适用于分享。
 
+## 调研新关卡
+
+分析一个此前未接触的奇域，通常需要先补充领域词典。完整流程见 [docs/new-stage-guide.md](docs/new-stage-guide.md)，简化为五步：
+
+```bash
+python src/crawl.py <LEVEL_ID> --out data/raw.json
+python src/analyze.py --raw data/raw.json --outdir out
+python scripts/suggest_lexicon.py out/<LEVEL_ID>/analysis.json
+# 按候选词补充 my_domain.json
+python src/analyze.py --raw data/raw.json --outdir out --domain-lexicon my_domain.json
+```
+
+首轮分析的覆盖率低于 70% 时，痛点聚类不完整，需补充词典后复跑。`suggest_lexicon.py` 按区分度列出未命中评论中的高频片段与例句，供人工筛选。
+
+判断标准：
+
+| 指标 | 目标 |
+|---|---|
+| 覆盖率 | 70% 以上 |
+| 最大类别占比 | 不超过已分类评论的 50% |
+| 未命中聚类 | 没有集中的方向 |
+
+领域词典按关卡维护，不跨关卡复用。同为棋类，中国象棋的「长将」、五子棋的「禁手」、国际象棋的「王车易位」互不通用。
+
+## 接入 AI 助手
+
+项目提供两种接入方式，用于让 AI 助手直接执行分析流程。
+
+### Claude Code
+
+`.claude/skills/miliastra-review/` 是一个 skill，在项目目录内启动 Claude Code 后可直接调用：
+
+```
+/miliastra-review 分析奇域 50105539813
+```
+
+skill 中定义了前置检查、采集、覆盖率判断、词典补充、结论表述规则与常见误操作。
+
+### 其他助手
+
+`AGENTS.md` 描述了命令、硬性约束与代码结构，Codex 等支持该文件约定的工具会自动读取。其他助手可将其作为任务说明。
+
+两种方式共用同一套脚本，约束一致：采集不可并发、校验未通过不继续、结论需双口径。
+
 ## 方法论
 
 六份文档位于 [`methodology/`](methodology/)：
@@ -138,12 +182,15 @@ Excel 包含概览、模板剥离分析、评论明细、月度趋势、痛点�
 │   ├── excel_report.py     Excel 生成与校验
 │   └── dashboard.py        看板生成与校验
 ├── methodology/            方法论文档
+├── docs/                   使用指南
+├── .claude/skills/         Claude Code skill
 ├── templates/              领域词典模板
 ├── fixtures/               脱敏样例
 ├── examples/               完整案例
 ├── scripts/
 │   ├── build_example.py    生成公开案例
-│   └── check_leaks.py      脱敏泄漏检查
+│   ├── check_leaks.py      脱敏泄漏检查
+│   └── suggest_lexicon.py  词典候选词提取
 ├── tests/                  75 项单元测试
 └── .github/workflows/      CI
 ```
