@@ -94,7 +94,7 @@ python src/analyze.py --level-id <LEVEL_ID> --domain-lexicon my_domain.json
 | [02 模板语剥离](methodology/02-template-stripping.md) | 54% 的评论是模板，不剥离结论会偏 |
 | [03 痛点聚类](methodology/03-topic-clustering.md) | 词典召回、否定剔除、泛词处理、类别粒度 |
 | [04 趋势陷阱](methodology/04-trend-pitfalls.md) | 分母稀释、置信区间、趋势检验 |
-| [05 先验证再下结论](methodology/05-verify-before-concluding.md) | 结论要写明推翻条件；三类陈述分开标注 |
+| [05 结论的写法](methodology/05-verify-before-concluding.md) | 结论要可推翻；三类陈述分开标注；不确定就说不确定 |
 | [06 交付物检查](methodology/06-delivery-checklist.md) | 文件生成不等于可交付；脱敏检查 |
 
 几条核心规则：
